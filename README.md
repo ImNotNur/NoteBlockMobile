@@ -2,6 +2,8 @@
 
 An Android mobile version of **Note Block Studio** built with **Kotlin**, **Jetpack Compose**, and **Material 3**.
 
+> **Note:** This project is **AI-assisted** — designed, directed, and tested on real Android hardware by the author, with code generation and debugging assistance from AI.
+
 ## Features
 - **16 Minecraft Note Block Instruments** — Harp, Double Bass, Bass Drum, Snare, Click, Guitar, Flute, Bell, Chime, Xylophone, Iron Xylophone, Cow Bell, Didgeridoo, Bit, Banjo, and Pling synthesized procedurally in real time (44.1 kHz PCM, no proprietary assets).
 - **Adaptive Portrait & Landscape UI** — Tuned layouts for phones and tablets with seamless rotation during playback.
