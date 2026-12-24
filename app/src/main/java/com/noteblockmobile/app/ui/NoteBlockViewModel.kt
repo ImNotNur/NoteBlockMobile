@@ -1,8 +1,9 @@
 package com.noteblockmobile.app.ui
 
+import android.app.Application
 import android.content.Context
 import android.net.Uri
-import androidx.lifecycle.ViewModel
+import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.noteblockmobile.app.audio.AudioEngine
 import com.noteblockmobile.app.export.McWorldExporter
@@ -51,8 +52,8 @@ data class StudioUiState(
     val showSettingsDialog: Boolean = false
 )
 
-class NoteBlockViewModel : ViewModel() {
-    private val audioEngine = AudioEngine()
+class NoteBlockViewModel(application: Application) : AndroidViewModel(application) {
+    private val audioEngine = AudioEngine(application.applicationContext)
 
     private val _uiState = MutableStateFlow(StudioUiState())
     val uiState: StateFlow<StudioUiState> = _uiState.asStateFlow()

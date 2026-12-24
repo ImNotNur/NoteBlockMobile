@@ -1,6 +1,5 @@
 package com.noteblockmobile.app.export
 
-import com.noteblockmobile.app.model.NoteEvent
 import com.noteblockmobile.app.model.NoteMath
 import com.noteblockmobile.app.model.Song
 import java.io.ByteArrayOutputStream
@@ -14,15 +13,21 @@ import kotlin.math.ceil
 /**
  * Exports a Song as a Minecraft Bedrock Edition flat world (.mcworld zip archive).
  *
- * World layout along the +X axis starting at (x = 4, y = 4, z = 4):
+ * World layout along the +X (East) axis starting at (x = 4, y = 4, z = 4):
  *   - y = 0: bedrock
  *   - y = 1..2: dirt
  *   - y = 3: grass_block (flat world floor)
- *   - For each tick column (x = 4 + tick * 2):
- *       - Center spine at z = 4: redstone_wire / repeater chain so a player can flip a lever at (2,4,4)!
- *       - Parallel layer rows at z = 4 + (layerIdx + 1) * 2:
- *           - y = 3: instrument base block (oak_planks, sand, stone, glass, gold_block, etc.)
- *           - y = 4: minecraft:noteblock (plus note block entity NBT containing the exact click pitch 0..24)
+ *   - Starter block: stone at (2, 4, 4) with attached lever on top at (2, 5, 4)
+ *     (`lever_direction = "up_east_west"`)
+ *   - Redstone spine along z = 4:
+ *       - (3, 4, 4): redstone_wire
+ *       - For each tick column:
+ *           - busX = 4 + tick * 2: unpowered_repeater facing EAST (+X)
+ *           - wireX = busX + 1:    redstone_wire (powered bus node!)
+ *   - Perpendicular note block branches off `wireX` (NOT off the repeater!):
+ *       - For each layer that has a note on this tick, branch redstone_wire along +Z
+ *         and place the note block right beside/in front of the powered wire,
+ *         with its instrument base block underneath at y = 3.
  */
 object McWorldExporter {
 
@@ -42,46 +47,83 @@ object McWorldExporter {
         val lastTick = song.actualLastTick
         val activeLayers = song.layers.filter { it.notes.isNotEmpty() }.ifEmpty { song.layers.take(1) }
 
-        val maxBlockX = 8 + lastTick * 2
-        val maxBlockZ = 8 + (activeLayers.size + 1) * 2
+        val maxBlockX = 10 + lastTick * 2
+        val maxBlockZ = 10 + (activeLayers.size + 1) * 2
         val maxChunkX = (maxBlockX / 16) + 1
         val maxChunkZ = (maxBlockZ / 16) + 1
 
         // Map (chunkX, chunkZ) -> list of placed blocks inside that chunk
         val placedBlocks = mutableMapOf<Pair<Int, Int>, MutableList<PlacedBlock>>()
 
-        fun setBlock(x: Int, y: Int, z: Int, blockName: String, notePitch: Int? = null) {
+        fun setBlock(
+            x: Int,
+            y: Int,
+            z: Int,
+            blockName: String,
+            states: BlockState = BlockState.EMPTY,
+            notePitch: Int? = null
+        ) {
             val cx = Math.floorDiv(x, 16)
             val cz = Math.floorDiv(z, 16)
             val lx = Math.floorMod(x, 16)
             val lz = Math.floorMod(z, 16)
             placedBlocks.getOrPut(cx to cz) { mutableListOf() }
-                .add(PlacedBlock(lx, y, lz, blockName, notePitch))
+                .add(PlacedBlock(lx, y, lz, blockName, states, notePitch))
         }
+
+        // Compute repeater delay (0..3 in Bedrock -> 1..4 redstone ticks) based on song TPS
+        // Minecraft runs at 10 redstone ticks/sec (1 repeater tick = 0.1s).
+        val idealDelayTicks = (10.0 / song.tempoTps.coerceIn(2.0f, 20.0f)).toInt()
+        val repeaterDelay = (idealDelayTicks - 1).coerceIn(0, 3)
+
+        val eastRepeaterState = BlockState(
+            strings = mapOf("minecraft:cardinal_direction" to "east"),
+            ints = mapOf("repeater_delay" to repeaterDelay)
+        )
+        val leverOnTopState = BlockState(
+            strings = mapOf("lever_direction" to "up_east_west"),
+            bytes = mapOf("open_bit" to 0)
+        )
 
         // Starter switch & redstone spine
         setBlock(2, 4, 4, "minecraft:stone")
-        setBlock(2, 5, 4, "minecraft:lever")
+        setBlock(2, 5, 4, "minecraft:lever", states = leverOnTopState)
         setBlock(3, 4, 4, "minecraft:redstone_wire")
 
+        // Track maximum Z used on each tick so we only run redstone_wire as far as needed
         for (tick in 0..lastTick) {
-            val x = 4 + tick * 2
-            setBlock(x, 4, 4, "minecraft:unpowered_repeater")
-            setBlock(x + 1, 4, 4, "minecraft:redstone_wire")
-        }
+            val repeaterX = 4 + tick * 2
+            val wireX = repeaterX + 1
 
-        // Place note blocks and instrument base blocks per layer
-        activeLayers.forEachIndexed { layerIdx, layer ->
-            val z = 4 + (layerIdx + 1) * 2
-            for ((tick, note) in layer.notes) {
-                val x = 4 + tick * 2
-                val clampedKey = note.key.coerceIn(NoteMath.MIN_MC_KEY, NoteMath.MAX_MC_KEY)
-                // Base block under note block defines the Minecraft instrument
-                setBlock(x, 3, z, note.instrument.bedrockBaseBlock)
-                // Note block itself
-                setBlock(x, 4, z, "minecraft:noteblock", notePitch = clampedKey)
-                // Connect redstone line perpendicular to spine
-                setBlock(x, 4, z - 1, "minecraft:redstone_wire")
+            // Repeater pointing East (+X) directly into the redstone_wire at (wireX, 4, 4)
+            setBlock(repeaterX, 4, 4, "minecraft:unpowered_repeater", states = eastRepeaterState)
+            setBlock(wireX, 4, 4, "minecraft:redstone_wire")
+
+            // Find all layers that have a note on this tick
+            val tickNotes = activeLayers.mapIndexedNotNull { layerIdx, layer ->
+                val note = layer.notes[tick] ?: return@mapIndexedNotNull null
+                layerIdx to note
+            }
+
+            if (tickNotes.isNotEmpty()) {
+                val maxLayerIdx = tickNotes.maxOf { it.first }
+                // Extend a redstone_wire branch along +Z from the powered wire node at (wireX, 4, 4)
+                val branchEndZ = 4 + (maxLayerIdx + 1) * 2
+                for (z in 5..branchEndZ) {
+                    setBlock(wireX, 4, z, "minecraft:redstone_wire")
+                }
+
+                // Place each note block immediately east of the wire branch (wireX + 1),
+                // powered directly by the adjacent redstone_wire!
+                for ((layerIdx, note) in tickNotes) {
+                    val noteZ = 4 + (layerIdx + 1) * 2
+                    val noteX = wireX + 1
+                    val clampedKey = note.key.coerceIn(NoteMath.MIN_MC_KEY, NoteMath.MAX_MC_KEY)
+                    // Base block under note block defines the Minecraft instrument
+                    setBlock(noteX, 3, noteZ, note.instrument.bedrockBaseBlock)
+                    // Note block itself
+                    setBlock(noteX, 4, noteZ, "minecraft:noteblock", notePitch = clampedKey)
+                }
             }
         }
 
@@ -126,15 +168,15 @@ object McWorldExporter {
         db.put(chunkKey(chunkX, chunkZ, 0x36), byteArrayOf(2, 0, 0, 0))
 
         // Build subchunk yIndex = 0 (covers world Y = 0..15)
-        val palette = LinkedHashMap<String, Int>()
-        fun paletteId(blockName: String): Int =
-            palette.getOrPut(blockName) { palette.size }
+        val palette = LinkedHashMap<PaletteEntry, Int>()
+        fun paletteId(entry: PaletteEntry): Int =
+            palette.getOrPut(entry) { palette.size }
 
         // Ensure air is index 0
-        val airId = paletteId("minecraft:air")
-        val bedrockId = paletteId("minecraft:bedrock")
-        val dirtId = paletteId("minecraft:dirt")
-        val grassId = paletteId("minecraft:grass_block")
+        val airId = paletteId(PaletteEntry("minecraft:air"))
+        val bedrockId = paletteId(PaletteEntry("minecraft:bedrock"))
+        val dirtId = paletteId(PaletteEntry("minecraft:dirt"))
+        val grassId = paletteId(PaletteEntry("minecraft:grass_block"))
 
         // Index order in Bedrock subchunk: (x * 16 + z) * 16 + y
         val blocks = IntArray(4096) { airId }
@@ -152,7 +194,7 @@ object McWorldExporter {
         for (b in extras) {
             if (b.ly !in 0..15) continue
             val idx = (b.lx * 16 + b.lz) * 16 + b.ly
-            blocks[idx] = paletteId(b.blockName)
+            blocks[idx] = paletteId(PaletteEntry(b.blockName, b.states))
 
             if (b.notePitch != null) {
                 val wx = chunkX * 16 + b.lx
@@ -180,14 +222,14 @@ object McWorldExporter {
         }
     }
 
-    private fun encodeSubChunkV8(blocks: IntArray, paletteNames: List<String>): ByteArray {
+    private fun encodeSubChunkV8(blocks: IntArray, paletteEntries: List<PaletteEntry>): ByteArray {
         val out = ByteArrayOutputStream()
         out.write(SUBCHUNK_VERSION)
         out.write(1) // 1 storage layer
 
         // Choose smallest valid Bedrock bits-per-block in {1,2,3,4,5,6,8,16}
         val bpb = listOf(1, 2, 3, 4, 5, 6, 8, 16)
-            .firstOrNull { (1 shl it) >= paletteNames.size } ?: 8
+            .firstOrNull { (1 shl it) >= paletteEntries.size } ?: 8
         out.write((bpb shl 1) or 0) // persistence flag 0
 
         val blocksPerWord = 32 / bpb
@@ -210,15 +252,18 @@ object McWorldExporter {
         out.write(buf.array())
 
         // Palette length (int32 LE)
-        val lenBuf = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(paletteNames.size)
+        val lenBuf = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(paletteEntries.size)
         out.write(lenBuf.array())
 
-        // Palette NBT compounds
-        for (name in paletteNames) {
+        // Palette NBT compounds with real block states
+        for (entry in paletteEntries) {
             val nbt = NbtWriter().apply {
                 beginCompound("")
-                writeStringTag("name", name)
+                writeStringTag("name", entry.name)
                 beginCompound("states")
+                entry.states.strings.forEach { (k, v) -> writeStringTag(k, v) }
+                entry.states.ints.forEach { (k, v) -> writeIntTag(k, v) }
+                entry.states.bytes.forEach { (k, v) -> writeByteTag(k, v) }
                 endCompound()
                 writeIntTag("version", 18100737) // Bedrock 1.20+ block state version
                 endCompound()
@@ -270,11 +315,27 @@ object McWorldExporter {
             .put(subY.toByte())
             .array()
 
+    data class BlockState(
+        val strings: Map<String, String> = emptyMap(),
+        val ints: Map<String, Int> = emptyMap(),
+        val bytes: Map<String, Int> = emptyMap()
+    ) {
+        companion object {
+            val EMPTY = BlockState()
+        }
+    }
+
+    private data class PaletteEntry(
+        val name: String,
+        val states: BlockState = BlockState.EMPTY
+    )
+
     private data class PlacedBlock(
         val lx: Int,
         val ly: Int,
         val lz: Int,
         val blockName: String,
+        val states: BlockState,
         val notePitch: Int?
     )
 }

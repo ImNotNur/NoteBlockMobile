@@ -18,9 +18,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Redo
+import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.FiberManualRecord
@@ -28,10 +29,8 @@ import androidx.compose.material.icons.filled.Loop
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Redo
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SkipPrevious
-import androidx.compose.material.icons.filled.Undo
 import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -43,12 +42,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.noteblockmobile.app.model.Instrument
+import com.noteblockmobile.app.model.NoteMath
 import com.noteblockmobile.app.model.OctaveLimitMode
 import com.noteblockmobile.app.ui.components.ExportDialog
 import com.noteblockmobile.app.ui.components.InstrumentBar
@@ -59,9 +60,12 @@ import com.noteblockmobile.app.ui.components.SongSettingsDialog
 import com.noteblockmobile.app.ui.theme.StudioColors
 
 /**
- * Main adaptive studio screen supporting BOTH Portrait and Landscape phone/tablet layouts:
- * - Portrait: Top transport bar -> Instrument strip -> Sequencer grid -> Bottom 25-key piano
- * - Landscape: Compact single-row transport bar -> Split Sequencer + taller wide piano bed
+ * NoteBlock Mobile v2 StudioScreen.
+ * Designed for clarity on both phones and 11"+ landscape tablets:
+ * - Clearly labeled action pills (Play/Pause, Rec, Loop, Import MIDI, Export, Settings)
+ * - Live workflow hint bar (so tapping grid vs recording with piano is immediately obvious)
+ * - Virtualized SequencerGrid for 60fps large-song performance
+ * - Adaptive 25-key piano bed
  */
 @Composable
 fun StudioScreen(
@@ -103,7 +107,7 @@ fun StudioScreen(
             .fillMaxSize()
             .background(StudioColors.BgDark)
     ) {
-        // Top Transport & Action Toolbar
+        // Top Transport & Action Toolbar (clear labeled buttons)
         TopTransportBar(
             state = state,
             isLandscape = isLandscape,
@@ -127,7 +131,7 @@ fun StudioScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .background(StudioColors.Emerald.copy(alpha = 0.16f))
-                        .padding(horizontal = 12.dp, vertical = 5.dp),
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -156,9 +160,32 @@ fun StudioScreen(
             onSelect = onSelectInstrument
         )
 
+        // Clear contextual hint bar
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(if (state.isRecordMode) StudioColors.Redstone.copy(alpha = 0.15f) else StudioColors.SurfaceElevated.copy(alpha = 0.6f))
+                .padding(horizontal = 12.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = if (state.isRecordMode) {
+                    "● RECORDING — Tap piano keys to write notes on tick ${if (state.isPlaying) state.playheadTick + 1 else state.selectedTick + 1}"
+                } else {
+                    "Tap any grid cell to place/erase ${state.selectedInstrument.shortName} · Key ${state.activeKey} (${NoteMath.noteNameForMcKey(state.activeKey)})"
+                },
+                color = if (state.isRecordMode) StudioColors.Redstone else StudioColors.TextSecondary,
+                fontSize = 11.sp,
+                fontWeight = if (state.isRecordMode) FontWeight.Bold else FontWeight.Normal,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+
         HorizontalDivider(color = StudioColors.Border, thickness = 1.dp)
 
-        // Adaptive workspace body: Sequencer + Piano tuned for Portrait vs Landscape
+        // Virtualized Sequencer Grid
         SequencerGrid(
             song = state.song,
             selectedLayerId = state.selectedLayerId,
@@ -169,18 +196,19 @@ fun StudioScreen(
             onToggleMute = onToggleMute,
             onToggleCell = onToggleCell,
             onAddLayer = onAddLayer,
-            modifier = Modifier.weight(if (isLandscape) 0.56f else 0.62f)
+            modifier = Modifier.weight(if (isLandscape) 0.56f else 0.60f)
         )
 
         HorizontalDivider(color = StudioColors.Border, thickness = 1.dp)
 
+        // Playable 25-key piano
         PianoKeyboard(
             activeKey = state.activeKey,
             selectedInstrument = state.selectedInstrument,
             showClickNumbers = state.showClickNumbers,
             octavePreviewShift = state.octavePreviewShift,
-            whiteKeyWidth = if (isLandscape) 48.dp else 38.dp,
-            keyboardHeight = if (isLandscape) 128.dp else 156.dp,
+            whiteKeyWidth = if (isLandscape) 50.dp else 38.dp,
+            keyboardHeight = if (isLandscape) 132.dp else 156.dp,
             onKeyPress = onPianoKeyPress,
             onShiftOctave = onShiftOctave
         )
@@ -237,23 +265,28 @@ private fun TopTransportBar(
         modifier = Modifier
             .fillMaxWidth()
             .background(StudioColors.Surface)
-            .padding(horizontal = 8.dp, vertical = if (isLandscape) 2.dp else 6.dp)
+            .padding(horizontal = 10.dp, vertical = if (isLandscape) 6.dp else 8.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
+        // Primary row: Title + Play/Pause/Rec/Loop + File Actions
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            // Song title & icon
+            // Brand + Song Title
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier
-                    .weight(1f)
+                    .clip(RoundedCornerShape(8.dp))
                     .clickable { onOpenSettings() }
+                    .padding(end = 6.dp)
             ) {
                 Box(
                     modifier = Modifier
-                        .size(28.dp)
+                        .size(30.dp)
                         .clip(RoundedCornerShape(8.dp))
                         .background(StudioColors.Emerald.copy(alpha = 0.2f))
                         .border(1.dp, StudioColors.Emerald, RoundedCornerShape(8.dp)),
@@ -263,7 +296,7 @@ private fun TopTransportBar(
                         imageVector = Icons.Filled.MusicNote,
                         contentDescription = null,
                         tint = StudioColors.Emerald,
-                        modifier = Modifier.size(16.dp)
+                        modifier = Modifier.size(18.dp)
                     )
                 }
                 Spacer(modifier = Modifier.width(8.dp))
@@ -284,58 +317,61 @@ private fun TopTransportBar(
                 }
             }
 
-            // Transport controls
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(2.dp)
-            ) {
-                IconButton(onClick = onRewind, modifier = Modifier.size(34.dp)) {
-                    Icon(Icons.Filled.SkipPrevious, "Rewind", tint = StudioColors.TextPrimary, modifier = Modifier.size(20.dp))
-                }
-                Box(
-                    modifier = Modifier
-                        .size(36.dp)
-                        .clip(CircleShape)
-                        .background(if (state.isPlaying) StudioColors.Playhead else StudioColors.Emerald)
-                        .clickable { onTogglePlay() },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = if (state.isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                        contentDescription = if (state.isPlaying) "Pause" else "Play",
-                        tint = Color(0xFF062111),
-                        modifier = Modifier.size(22.dp)
-                    )
-                }
-                IconButton(onClick = onToggleRecord, modifier = Modifier.size(34.dp)) {
-                    Icon(
-                        Icons.Filled.FiberManualRecord,
-                        "Record",
-                        tint = if (state.isRecordMode) StudioColors.Redstone else StudioColors.TextSecondary,
-                        modifier = Modifier.size(18.dp)
-                    )
-                }
-                IconButton(onClick = onToggleLoop, modifier = Modifier.size(34.dp)) {
-                    Icon(
-                        Icons.Filled.Loop,
-                        "Loop",
-                        tint = if (state.song.loopEnabled) StudioColors.Emerald else StudioColors.TextSecondary,
-                        modifier = Modifier.size(18.dp)
-                    )
-                }
-                IconButton(onClick = onPickMidiFile, modifier = Modifier.size(34.dp)) {
-                    Icon(Icons.Filled.UploadFile, "Import MIDI", tint = StudioColors.Diamond, modifier = Modifier.size(19.dp))
-                }
-                IconButton(onClick = onOpenExport, modifier = Modifier.size(34.dp)) {
-                    Icon(Icons.Filled.Download, "Export", tint = StudioColors.Gold, modifier = Modifier.size(19.dp))
-                }
-                IconButton(onClick = onOpenSettings, modifier = Modifier.size(34.dp)) {
-                    Icon(Icons.Filled.Settings, "Settings", tint = StudioColors.TextSecondary, modifier = Modifier.size(18.dp))
-                }
-            }
+            // Transport Pills
+            ActionPill(
+                icon = Icons.Filled.SkipPrevious,
+                label = "Start",
+                accent = StudioColors.TextPrimary,
+                filled = false,
+                onClick = onRewind
+            )
+            ActionPill(
+                icon = if (state.isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                label = if (state.isPlaying) "Pause" else "Play",
+                accent = if (state.isPlaying) StudioColors.Playhead else StudioColors.Emerald,
+                filled = true,
+                onClick = onTogglePlay
+            )
+            ActionPill(
+                icon = Icons.Filled.FiberManualRecord,
+                label = "Rec",
+                accent = if (state.isRecordMode) StudioColors.Redstone else StudioColors.TextSecondary,
+                filled = state.isRecordMode,
+                onClick = onToggleRecord
+            )
+            ActionPill(
+                icon = Icons.Filled.Loop,
+                label = "Loop",
+                accent = if (state.song.loopEnabled) StudioColors.Emerald else StudioColors.TextSecondary,
+                filled = state.song.loopEnabled,
+                onClick = onToggleLoop
+            )
+
+            // File Action Pills
+            ActionPill(
+                icon = Icons.Filled.UploadFile,
+                label = "Import MIDI",
+                accent = StudioColors.Diamond,
+                filled = false,
+                onClick = onPickMidiFile
+            )
+            ActionPill(
+                icon = Icons.Filled.Download,
+                label = "Export",
+                accent = StudioColors.Gold,
+                filled = false,
+                onClick = onOpenExport
+            )
+            ActionPill(
+                icon = Icons.Filled.Settings,
+                label = "Settings",
+                accent = StudioColors.TextSecondary,
+                filled = false,
+                onClick = onOpenSettings
+            )
         }
 
-        // Secondary compact row: Undo/Redo, click labels toggle, and Tempo slider
+        // Secondary row: Undo/Redo, click labels toggle, and Tempo slider
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -345,18 +381,18 @@ private fun TopTransportBar(
         ) {
             IconButton(onClick = onUndo, enabled = state.canUndo, modifier = Modifier.size(28.dp)) {
                 Icon(
-                    Icons.Filled.Undo,
+                    Icons.AutoMirrored.Filled.Undo,
                     "Undo",
                     tint = if (state.canUndo) StudioColors.TextPrimary else StudioColors.TextSecondary.copy(alpha = 0.35f),
-                    modifier = Modifier.size(16.dp)
+                    modifier = Modifier.size(18.dp)
                 )
             }
             IconButton(onClick = onRedo, enabled = state.canRedo, modifier = Modifier.size(28.dp)) {
                 Icon(
-                    Icons.Filled.Redo,
+                    Icons.AutoMirrored.Filled.Redo,
                     "Redo",
                     tint = if (state.canRedo) StudioColors.TextPrimary else StudioColors.TextSecondary.copy(alpha = 0.35f),
-                    modifier = Modifier.size(16.dp)
+                    modifier = Modifier.size(18.dp)
                 )
             }
 
@@ -366,10 +402,10 @@ private fun TopTransportBar(
                     .background(if (state.showClickNumbers) StudioColors.SurfaceElevated else StudioColors.BgDark)
                     .border(1.dp, StudioColors.Border, RoundedCornerShape(6.dp))
                     .clickable { onToggleClicks() }
-                    .padding(horizontal = 8.dp, vertical = 3.dp)
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
             ) {
                 Text(
-                    text = if (state.showClickNumbers) "0–24 Clicks" else "Note Names",
+                    text = if (state.showClickNumbers) "Labels: 0–24 Clicks" else "Labels: Note Names",
                     color = StudioColors.TextPrimary,
                     fontSize = 10.sp,
                     fontWeight = FontWeight.Medium
@@ -379,22 +415,57 @@ private fun TopTransportBar(
             Text(
                 text = "Tempo",
                 color = StudioColors.TextSecondary,
-                fontSize = 10.sp
+                fontSize = 11.sp
             )
             Slider(
                 value = state.song.tempoTps,
                 onValueChange = onTempoChange,
                 valueRange = 2f..20f,
                 modifier = Modifier
-                    .width(if (isLandscape) 160.dp else 130.dp)
+                    .width(if (isLandscape) 180.dp else 130.dp)
                     .height(24.dp)
             )
             Text(
-                text = "${(state.song.tempoTps * 15).toInt()} BPM",
+                text = "${"%.1f".format(state.song.tempoTps)} TPS (${(state.song.tempoTps * 15).toInt()} BPM)",
                 color = StudioColors.Gold,
-                fontSize = 10.sp,
+                fontSize = 11.sp,
                 fontWeight = FontWeight.Bold
             )
         }
+    }
+}
+
+@Composable
+private fun ActionPill(
+    icon: ImageVector,
+    label: String,
+    accent: Color,
+    filled: Boolean,
+    onClick: () -> Unit
+) {
+    val bg = if (filled) accent.copy(alpha = 0.22f) else StudioColors.SurfaceElevated
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(bg)
+            .border(1.dp, if (filled) accent else StudioColors.Border, RoundedCornerShape(8.dp))
+            .clickable { onClick() }
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp)
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = label,
+            tint = accent,
+            modifier = Modifier.size(16.dp)
+        )
+        Text(
+            text = label,
+            color = if (filled) StudioColors.TextPrimary else accent,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1
+        )
     }
 }
