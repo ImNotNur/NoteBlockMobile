@@ -71,10 +71,8 @@ object McWorldExporter {
                 .add(PlacedBlock(lx, y, lz, blockName, states, notePitch))
         }
 
-        // Compute repeater delay (0..3 in Bedrock -> 1..4 redstone ticks) based on song TPS
-        // Minecraft runs at 10 redstone ticks/sec (1 repeater tick = 0.1s).
-        val idealDelayTicks = (10.0 / song.tempoTps.coerceIn(2.0f, 20.0f)).toInt()
-        val repeaterDelay = (idealDelayTicks - 1).coerceIn(0, 3)
+        // Set Bedrock repeater_delay to MAX (3 = 4 redstone ticks) so playback doesn't outrun itself.
+        val repeaterDelay = 3
 
         // In Bedrock Edition, `minecraft:cardinal_direction = "west"` faces the repeater's
         // OUTPUT arrow toward EAST (+X), away from the starter lever at x = 2.
