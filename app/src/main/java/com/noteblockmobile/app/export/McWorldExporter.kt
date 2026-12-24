@@ -47,7 +47,7 @@ object McWorldExporter {
         val lastTick = song.actualLastTick
         val activeLayers = song.layers.filter { it.notes.isNotEmpty() }.ifEmpty { song.layers.take(1) }
 
-        val maxBlockX = 10 + lastTick * 2
+        val maxBlockX = 12 + lastTick * 4
         val maxBlockZ = 10 + (activeLayers.size + 1) * 2
         val maxChunkX = (maxBlockX / 16) + 1
         val maxChunkZ = (maxBlockZ / 16) + 1
@@ -76,8 +76,10 @@ object McWorldExporter {
         val idealDelayTicks = (10.0 / song.tempoTps.coerceIn(2.0f, 20.0f)).toInt()
         val repeaterDelay = (idealDelayTicks - 1).coerceIn(0, 3)
 
-        val eastRepeaterState = BlockState(
-            strings = mapOf("minecraft:cardinal_direction" to "east"),
+        // In Bedrock Edition, `minecraft:cardinal_direction = "west"` faces the repeater's
+        // OUTPUT arrow toward EAST (+X), away from the starter lever at x = 2.
+        val eastPointingRepeaterState = BlockState(
+            strings = mapOf("minecraft:cardinal_direction" to "west"),
             ints = mapOf("repeater_delay" to repeaterDelay)
         )
         val leverOnTopState = BlockState(
@@ -90,14 +92,24 @@ object McWorldExporter {
         setBlock(2, 5, 4, "minecraft:lever", states = leverOnTopState)
         setBlock(3, 4, 4, "minecraft:redstone_wire")
 
-        // Track maximum Z used on each tick so we only run redstone_wire as far as needed
+        // 4-block tick spacing prevents adjacent tick stubs from merging into each other:
+        //   repeaterX = 4 + tick * 4 : unpowered_repeater (output pointing East +X)
+        //   wireX     = repeaterX + 1: redstone_wire bus node (spine + branch along +Z)
+        //   stubX     = repeaterX + 2: redstone_wire stub running straight East into note block
+        //   noteX     = repeaterX + 3: minecraft:noteblock (powered head-on by stubX!)
         for (tick in 0..lastTick) {
-            val repeaterX = 4 + tick * 2
+            val repeaterX = 4 + tick * 4
             val wireX = repeaterX + 1
+            val stubX = repeaterX + 2
+            val noteX = repeaterX + 3
 
-            // Repeater pointing East (+X) directly into the redstone_wire at (wireX, 4, 4)
-            setBlock(repeaterX, 4, 4, "minecraft:unpowered_repeater", states = eastRepeaterState)
+            // Main spine along z = 4
+            setBlock(repeaterX, 4, 4, "minecraft:unpowered_repeater", states = eastPointingRepeaterState)
             setBlock(wireX, 4, 4, "minecraft:redstone_wire")
+            setBlock(stubX, 4, 4, "minecraft:redstone_wire")
+            if (tick < lastTick) {
+                setBlock(noteX, 4, 4, "minecraft:redstone_wire")
+            }
 
             // Find all layers that have a note on this tick
             val tickNotes = activeLayers.mapIndexedNotNull { layerIdx, layer ->
@@ -113,15 +125,14 @@ object McWorldExporter {
                     setBlock(wireX, 4, z, "minecraft:redstone_wire")
                 }
 
-                // Place each note block immediately east of the wire branch (wireX + 1),
-                // powered directly by the adjacent redstone_wire!
+                // Route a perpendicular redstone_wire stub directly INTO each note block
                 for ((layerIdx, note) in tickNotes) {
                     val noteZ = 4 + (layerIdx + 1) * 2
-                    val noteX = wireX + 1
                     val clampedKey = note.key.coerceIn(NoteMath.MIN_MC_KEY, NoteMath.MAX_MC_KEY)
+                    setBlock(stubX, 4, noteZ, "minecraft:redstone_wire")
                     // Base block under note block defines the Minecraft instrument
                     setBlock(noteX, 3, noteZ, note.instrument.bedrockBaseBlock)
-                    // Note block itself
+                    // Note block directly in front of the wire stub at stubX
                     setBlock(noteX, 4, noteZ, "minecraft:noteblock", notePitch = clampedKey)
                 }
             }
