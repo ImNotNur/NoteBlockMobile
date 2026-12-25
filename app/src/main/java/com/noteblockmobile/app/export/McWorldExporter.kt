@@ -106,7 +106,8 @@ object McWorldExporter {
         }
 
         val buttonOnTop = BlockState(
-            ints = mapOf("facing_direction" to 1, "button_pressed_bit" to 0)
+            ints = mapOf("facing_direction" to 1),
+            bytes = mapOf("button_pressed_bit" to 0)
         )
 
         // --- 1. Central 3-block-wide glass pathway ---
@@ -156,22 +157,36 @@ object McWorldExporter {
             return needed - 1
         }
 
-        // Helper to place a tick's note blocks compactly beside the powered wire node
-        fun placeNotesForTick(tick: Int, baseX: Int, baseZ: Int) {
+        // Helper to place a tick's note blocks directly touching the strongly-powered solid block
+        // at (powerX, 4, baseZ). Because the repeater strongly powers that solid block, ALL
+        // adjacent note blocks (North, South, and Top) are 100% guaranteed to fire!
+        fun placeNotesForTick(tick: Int, powerX: Int, baseZ: Int) {
             val tickNotes = activeLayers.mapIndexedNotNull { _, layer ->
                 layer.notes[tick]
             }
             tickNotes.forEachIndexed { idx, note ->
                 val clampedKey = note.key.coerceIn(NoteMath.MIN_MC_KEY, NoteMath.MAX_MC_KEY)
-                val noteZ = if (idx % 2 == 0) baseZ - 1 else baseZ + 1
-                val offsetX = (idx / 2)
-                val noteX = baseX + offsetX
-                if (idx >= 2) {
-                    // Connect extra polyphony notes with adjacent wire
-                    setBlock(noteX, 4, baseZ, "minecraft:redstone_wire")
+                when (idx) {
+                    0 -> {
+                        setBlock(powerX, 3, baseZ - 1, note.instrument.bedrockBaseBlock)
+                        setBlock(powerX, 4, baseZ - 1, "minecraft:noteblock", notePitch = clampedKey)
+                    }
+                    1 -> {
+                        setBlock(powerX, 3, baseZ + 1, note.instrument.bedrockBaseBlock)
+                        setBlock(powerX, 4, baseZ + 1, "minecraft:noteblock", notePitch = clampedKey)
+                    }
+                    2 -> {
+                        // Directly on top of the strongly-powered block (uses its own base block if index 2+)
+                        setBlock(powerX, 5, baseZ, "minecraft:noteblock", notePitch = clampedKey)
+                    }
+                    else -> {
+                        // Extra polyphony notes branch via redstone_wire continuing outward from the power block
+                        val step = idx - 2
+                        val noteZ = if (step % 2 == 1) baseZ - 1 - ((step + 1) / 2) * 2 else baseZ + 1 + (step / 2) * 2
+                        setBlock(powerX, 3, noteZ, note.instrument.bedrockBaseBlock)
+                        setBlock(powerX, 4, noteZ, "minecraft:noteblock", notePitch = clampedKey)
+                    }
                 }
-                setBlock(noteX, 3, noteZ, note.instrument.bedrockBaseBlock)
-                setBlock(noteX, 4, noteZ, "minecraft:noteblock", notePitch = clampedKey)
             }
         }
 
@@ -191,24 +206,34 @@ object McWorldExporter {
             val dir = if (goingWest) Dir.WEST else Dir.EAST
             val delay = nextDelay(tick)
 
+            // Repeater strongly powers the solid block right in front of it!
             setBlock(cellX, 4, rowZ, "minecraft:unpowered_repeater", states = repeaterState(dir, delay))
-            val wireX = if (goingWest) cellX - 1 else cellX + 1
+            val powerX = if (goingWest) cellX - 1 else cellX + 1
             val tailX = if (goingWest) cellX - 2 else cellX + 2
-            setBlock(wireX, 4, rowZ, "minecraft:redstone_wire")
-            if (col < TICKS_PER_ROW - 1 && tick < halfTicks - 1) {
-                setBlock(tailX, 4, rowZ, "minecraft:redstone_wire")
-            }
+            setBlock(powerX, 4, rowZ, "minecraft:stone")
+            setBlock(tailX, 4, rowZ, "minecraft:redstone_wire")
 
-            placeNotesForTick(tick, wireX, rowZ)
+            placeNotesForTick(tick, powerX, rowZ)
 
-            // Turnaround at end of row -> step forward (+Z) to next row
+            // Turnaround at end of row -> step forward (+Z) and bridge all the way into next row's cellX
             if (col == TICKS_PER_ROW - 1 && tick < halfTicks - 1) {
-                for (z in (rowZ + 1) until (rowZ + rowPitchZ)) {
+                val nextRowZ = rowZ + rowPitchZ
+                val nextGoingWest = ((row + 1) % 2 == 0)
+                val nextCellX = if (nextGoingWest) {
+                    leftWingStartX + wingWidth - 3
+                } else {
+                    leftWingStartX + 3
+                }
+                for (z in (rowZ + 1)..nextRowZ) {
                     setBlock(tailX, 4, z, "minecraft:redstone_wire")
                 }
-                setBlock(tailX, 4, rowZ + rowPitchZ, "minecraft:redstone_wire")
+                val minX = minOf(tailX, nextCellX)
+                val maxX = maxOf(tailX, nextCellX)
+                for (x in minX..maxX) {
+                    if (x != nextCellX) setBlock(x, 4, nextRowZ, "minecraft:redstone_wire")
+                }
             }
-            lastLeftX = wireX
+            lastLeftX = tailX
             lastLeftZ = rowZ
         }
 
@@ -247,22 +272,34 @@ object McWorldExporter {
             val dir = if (goingEast) Dir.EAST else Dir.WEST
             val delay = nextDelay(i)
 
+            // Repeater strongly powers the solid block right in front of it!
             setBlock(cellX, 4, rowZ, "minecraft:unpowered_repeater", states = repeaterState(dir, delay))
-            val wireX = if (goingEast) cellX + 1 else cellX - 1
+            val powerX = if (goingEast) cellX + 1 else cellX - 1
             val tailX = if (goingEast) cellX + 2 else cellX - 2
-            setBlock(wireX, 4, rowZ, "minecraft:redstone_wire")
-            if (col < TICKS_PER_ROW - 1 && i < totalTicks - 1) {
+            setBlock(powerX, 4, rowZ, "minecraft:stone")
+            if (i < totalTicks - 1) {
                 setBlock(tailX, 4, rowZ, "minecraft:redstone_wire")
             }
 
-            placeNotesForTick(i, wireX, rowZ)
+            placeNotesForTick(i, powerX, rowZ)
 
-            // Turnaround at end of row -> step back (-Z) toward entrance
+            // Turnaround at end of row -> step back (-Z) and bridge all the way into next row's cellX
             if (col == TICKS_PER_ROW - 1 && i < totalTicks - 1 && rowZ - rowPitchZ >= startZ) {
-                for (z in (rowZ - 1) downTo (rowZ - rowPitchZ + 1)) {
+                val nextRowZ = rowZ - rowPitchZ
+                val nextGoingEast = ((row + 1) % 2 == 0)
+                val nextCellX = if (nextGoingEast) {
+                    rightWingStartX + 3
+                } else {
+                    rightWingStartX + wingWidth - 3
+                }
+                for (z in (rowZ - 1) downTo nextRowZ) {
                     setBlock(tailX, 4, z, "minecraft:redstone_wire")
                 }
-                setBlock(tailX, 4, rowZ - rowPitchZ, "minecraft:redstone_wire")
+                val minX = minOf(tailX, nextCellX)
+                val maxX = maxOf(tailX, nextCellX)
+                for (x in minX..maxX) {
+                    if (x != nextCellX) setBlock(x, 4, nextRowZ, "minecraft:redstone_wire")
+                }
             }
         }
 
