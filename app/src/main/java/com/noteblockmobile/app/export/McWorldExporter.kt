@@ -8,27 +8,28 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
-import kotlin.math.abs
 import kotlin.math.ceil
 
 /**
  * Exports a Song as a Minecraft Bedrock Edition flat world (.mcworld zip archive).
  *
- * v2.1 symmetric PC-NBS-style layout:
- *   - y = 0: bedrock, y = 1..2: dirt, y = 3: grass_block
- *   - Center redstone spine along z = centerZ (y = 4) running East (+X).
- *   - Elevated glass walkway right above the spine at (x, 6, centerZ) so you can
- *     calmly walk straight down the middle and listen in stereo without breaking redstone.
- *   - Even layers branch compactly North (-Z); odd layers branch compactly South (+Z).
- *     Both wings are powered from the same tick node on the spine, cutting wire distance in half.
- *   - Every 12 blocks along a branch, a minimal-delay repeater boosts signal strength so
- *     100% of note blocks get full redstone power even on huge 24-layer MIDI songs.
- *   - Every note block sits directly in front of a perpendicular redstone_wire stub (East).
+ * v2.2.0 Serpentine (snake) layout with central glass pathway & control panel:
+ *   - Control panel at the entrance (bottom center) with stone BUTTONS (auto-reset):
+ *       - Start Song (`minecraft:stone_button` on stone block -> feeds redstone line)
+ *       - Day / Night (`minecraft:command_block` with `time set day/night`)
+ *       - Clear / Rain (`minecraft:command_block` with `weather clear/rain`)
+ *   - 3-block-wide glass pathway (`minecraft:glass`) running straight down the middle (+Z).
+ *   - Left wing snakes back-and-forth going forward for the FIRST half of the song.
+ *   - Top crossover bridges the redstone signal across the far end to the right wing.
+ *   - Right wing snakes back-and-forth coming back for the SECOND half of the song.
+ *   - Every tick has a repeater (output pointing along the snake direction) with
+ *     auto-calculated `repeater_delay` (0..3) so signal strength is always refreshed to 15.
  */
 object McWorldExporter {
 
     private const val SUBCHUNK_VERSION = 8
     private const val BLOCK_VERSION_CHUNK = 40 // Bedrock 1.20/1.21 chunk format marker
+    private const val TICKS_PER_ROW = 8
 
     fun exportToBytes(song: Song): ByteArray {
         val baos = ByteArrayOutputStream()
@@ -43,15 +44,29 @@ object McWorldExporter {
         val lastTick = song.actualLastTick
         val activeLayers = song.layers.filter { it.notes.isNotEmpty() }.ifEmpty { song.layers.take(1) }
 
-        val maxWingPairs = ((activeLayers.size + 1) / 2).coerceAtLeast(1)
-        val centerZ = maxOf(16, maxWingPairs * 2 + 6)
+        val totalTicks = (lastTick + 1).coerceAtLeast(1)
+        val halfTicks = ((totalTicks + 1) / 2).coerceAtLeast(1)
+        val rowsPerWing = ((halfTicks + TICKS_PER_ROW - 1) / TICKS_PER_ROW).coerceAtLeast(1)
 
-        val maxBlockX = 12 + lastTick * 4
-        val maxBlockZ = centerZ + maxWingPairs * 2 + 8
+        // Wing & walkway geometry (all positive coordinates)
+        val rowPitchX = 3 // 3 blocks per tick along X: repeater, wire, note/turn
+        val wingWidth = TICKS_PER_ROW * rowPitchX + 4
+        val leftWingStartX = 4
+        val pathLeftX = leftWingStartX + wingWidth + 2
+        val pathRightX = pathLeftX + 2 // 3-block wide glass pathway
+        val pathCenterX = pathLeftX + 1
+        val rightWingStartX = pathRightX + 3
+
+        val startZ = 8
+        val rowPitchZ = 4 // Z spacing between serpentine rows so note blocks never collide
+        val lastRowZ = startZ + (rowsPerWing - 1) * rowPitchZ
+        val crossoverZ = lastRowZ + 5
+
+        val maxBlockX = rightWingStartX + wingWidth + 6
+        val maxBlockZ = crossoverZ + 6
         val maxChunkX = (maxBlockX / 16) + 1
         val maxChunkZ = (maxBlockZ / 16) + 1
 
-        // Map (chunkX, chunkZ) -> list of placed blocks inside that chunk
         val placedBlocks = mutableMapOf<Pair<Int, Int>, MutableList<PlacedBlock>>()
 
         fun setBlock(
@@ -60,7 +75,8 @@ object McWorldExporter {
             z: Int,
             blockName: String,
             states: BlockState = BlockState.EMPTY,
-            notePitch: Int? = null
+            notePitch: Int? = null,
+            command: String? = null
         ) {
             if (x < 0 || z < 0) return
             val cx = Math.floorDiv(x, 16)
@@ -68,132 +84,185 @@ object McWorldExporter {
             val lx = Math.floorMod(x, 16)
             val lz = Math.floorMod(z, 16)
             placedBlocks.getOrPut(cx to cz) { mutableListOf() }
-                .add(PlacedBlock(lx, y, lz, blockName, states, notePitch))
+                .add(PlacedBlock(lx, y, lz, blockName, states, notePitch, command))
         }
 
-        // Auto-calculate the best delay (0..3 in Bedrock -> 1..4 redstone ticks, 100ms each)
-        // for EACH repeater using a cumulative timing accumulator so overall tempo matches
-        // the song's TPS accurately without rounding drift.
+        // In Bedrock Edition, repeater `cardinal_direction` is opposite the output arrow:
+        //   "west"  -> output points East  (+X)
+        //   "east"  -> output points West  (-X)
+        //   "north" -> output points South (+Z)
+        //   "south" -> output points North (-Z)
+        fun repeaterState(outputDir: Dir, delay: Int): BlockState {
+            val cardinal = when (outputDir) {
+                Dir.EAST -> "west"
+                Dir.WEST -> "east"
+                Dir.SOUTH -> "north"
+                Dir.NORTH -> "south"
+            }
+            return BlockState(
+                strings = mapOf("minecraft:cardinal_direction" to cardinal),
+                ints = mapOf("repeater_delay" to delay.coerceIn(0, 3))
+            )
+        }
+
+        val buttonOnTop = BlockState(
+            ints = mapOf("facing_direction" to 1, "button_pressed_bit" to 0)
+        )
+
+        // --- 1. Central 3-block-wide glass pathway ---
+        for (z in (startZ - 3)..(crossoverZ - 2)) {
+            for (x in pathLeftX..pathRightX) {
+                setBlock(x, 4, z, "minecraft:glass")
+            }
+        }
+
+        // --- 2. Control panel at the entrance (buttons auto-reset!) ---
+        val panelZ = startZ - 4
+        setBlock(pathCenterX, 4, panelZ, "minecraft:stone")
+        setBlock(pathCenterX, 5, panelZ, "minecraft:stone_button", states = buttonOnTop)
+
+        // Command blocks for Time & Weather right beside the start button
+        setBlock(pathLeftX - 2, 4, panelZ, "minecraft:command_block", command = "time set day")
+        setBlock(pathLeftX - 2, 5, panelZ, "minecraft:stone_button", states = buttonOnTop)
+
+        setBlock(pathLeftX - 1, 4, panelZ, "minecraft:command_block", command = "time set night")
+        setBlock(pathLeftX - 1, 5, panelZ, "minecraft:stone_button", states = buttonOnTop)
+
+        setBlock(pathRightX + 1, 4, panelZ, "minecraft:command_block", command = "weather clear")
+        setBlock(pathRightX + 1, 5, panelZ, "minecraft:stone_button", states = buttonOnTop)
+
+        setBlock(pathRightX + 2, 4, panelZ, "minecraft:command_block", command = "weather rain")
+        setBlock(pathRightX + 2, 5, panelZ, "minecraft:stone_button", states = buttonOnTop)
+
+        // Connect start button under the glass edge over to the first left-wing tick
+        val firstCellX = leftWingStartX + wingWidth - 3
+        for (x in (pathCenterX - 1) downTo firstCellX) {
+            setBlock(x, 4, panelZ, "minecraft:redstone_wire")
+        }
+        for (z in (panelZ + 1) until startZ) {
+            setBlock(firstCellX, 4, z, "minecraft:redstone_wire")
+        }
+
+        // Cumulative tempo accumulator for accurate per-repeater delays
         val redstoneTicksPerSongTick = (10.0 / song.tempoTps.coerceIn(2.0f, 20.0f))
         var targetCumulativeRt = 0.0
         var actualCumulativeRt = 0.0
 
-        val leverOnTopState = BlockState(
-            strings = mapOf("lever_direction" to "up_east_west"),
-            bytes = mapOf("open_bit" to 0)
-        )
-        // Repeater facing North (-Z): output points toward North => cardinal_direction = "south"
-        val northPointingRepeater = BlockState(
-            strings = mapOf("minecraft:cardinal_direction" to "south"),
-            ints = mapOf("repeater_delay" to 0)
-        )
-        // Repeater facing South (+Z): output points toward South => cardinal_direction = "north"
-        val southPointingRepeater = BlockState(
-            strings = mapOf("minecraft:cardinal_direction" to "north"),
-            ints = mapOf("repeater_delay" to 0)
-        )
-
-        // Elevated glass walkway right over the center spine so the player can walk calmly along +X
-        for (x in 0..(maxBlockX - 4)) {
-            setBlock(x, 6, centerZ, "minecraft:glass")
+        fun nextDelay(tick: Int): Int {
+            if (tick == 0) return 0
+            targetCumulativeRt += redstoneTicksPerSongTick
+            val needed = kotlin.math.round(targetCumulativeRt - actualCumulativeRt).toInt().coerceIn(1, 4)
+            actualCumulativeRt += needed
+            return needed - 1
         }
 
-        // Starter switch & redstone spine
-        setBlock(2, 4, centerZ, "minecraft:stone")
-        setBlock(2, 5, centerZ, "minecraft:lever", states = leverOnTopState)
-        setBlock(3, 4, centerZ, "minecraft:redstone_wire")
-
-        // Map layer index -> symmetric wing Z coordinate
-        fun wingZForLayer(layerIdx: Int): Int {
-            val pairIndex = layerIdx / 2
-            val offset = 2 + pairIndex * 2
-            return if (layerIdx % 2 == 0) centerZ - offset else centerZ + offset
+        // Helper to place a tick's note blocks compactly beside the powered wire node
+        fun placeNotesForTick(tick: Int, baseX: Int, baseZ: Int) {
+            val tickNotes = activeLayers.mapIndexedNotNull { _, layer ->
+                layer.notes[tick]
+            }
+            tickNotes.forEachIndexed { idx, note ->
+                val clampedKey = note.key.coerceIn(NoteMath.MIN_MC_KEY, NoteMath.MAX_MC_KEY)
+                val noteZ = if (idx % 2 == 0) baseZ - 1 else baseZ + 1
+                val offsetX = (idx / 2)
+                val noteX = baseX + offsetX
+                if (idx >= 2) {
+                    // Connect extra polyphony notes with adjacent wire
+                    setBlock(noteX, 4, baseZ, "minecraft:redstone_wire")
+                }
+                setBlock(noteX, 3, noteZ, note.instrument.bedrockBaseBlock)
+                setBlock(noteX, 4, noteZ, "minecraft:noteblock", notePitch = clampedKey)
+            }
         }
 
-        // 4-block tick spacing prevents adjacent tick stubs from merging into each other:
-        //   repeaterX = 4 + tick * 4 : unpowered_repeater (output pointing East +X)
-        //   wireX     = repeaterX + 1: redstone_wire bus node (spine + N/S wings)
-        //   stubX     = repeaterX + 2: redstone_wire stub running straight East into note block
-        //   noteX     = repeaterX + 3: minecraft:noteblock (powered head-on by stubX!)
-        for (tick in 0..lastTick) {
-            val repeaterX = 4 + tick * 4
-            val wireX = repeaterX + 1
-            val stubX = repeaterX + 2
-            val noteX = repeaterX + 3
-
-            val stepRedstoneTicks = if (tick == 0) {
-                1 // Start immediately on lever flip
+        // --- 3. Left Wing (first half: ticks 0..halfTicks-1, snaking forward +Z) ---
+        var lastLeftX = firstCellX
+        var lastLeftZ = startZ
+        for (tick in 0 until halfTicks) {
+            val row = tick / TICKS_PER_ROW
+            val col = tick % TICKS_PER_ROW
+            val goingWest = (row % 2 == 0) // Starts near walkway heading West, turns around going East
+            val rowZ = startZ + row * rowPitchZ
+            val cellX = if (goingWest) {
+                leftWingStartX + wingWidth - 3 - (col * rowPitchX)
             } else {
-                targetCumulativeRt += redstoneTicksPerSongTick
-                val needed = kotlin.math.round(targetCumulativeRt - actualCumulativeRt).toInt()
-                needed.coerceIn(1, 4)
+                leftWingStartX + 3 + (col * rowPitchX)
             }
-            if (tick > 0) {
-                actualCumulativeRt += stepRedstoneTicks
-            }
+            val dir = if (goingWest) Dir.WEST else Dir.EAST
+            val delay = nextDelay(tick)
 
-            // In Bedrock Edition, `minecraft:cardinal_direction = "west"` faces the repeater's
-            // OUTPUT arrow toward EAST (+X), away from the starter lever at x = 2.
-            val repeaterState = BlockState(
-                strings = mapOf("minecraft:cardinal_direction" to "west"),
-                ints = mapOf("repeater_delay" to (stepRedstoneTicks - 1))
-            )
-
-            // Main spine along z = centerZ
-            setBlock(repeaterX, 4, centerZ, "minecraft:unpowered_repeater", states = repeaterState)
-            setBlock(wireX, 4, centerZ, "minecraft:redstone_wire")
-            setBlock(stubX, 4, centerZ, "minecraft:redstone_wire")
-            if (tick < lastTick) {
-                setBlock(noteX, 4, centerZ, "minecraft:redstone_wire")
+            setBlock(cellX, 4, rowZ, "minecraft:unpowered_repeater", states = repeaterState(dir, delay))
+            val wireX = if (goingWest) cellX - 1 else cellX + 1
+            val tailX = if (goingWest) cellX - 2 else cellX + 2
+            setBlock(wireX, 4, rowZ, "minecraft:redstone_wire")
+            if (col < TICKS_PER_ROW - 1 && tick < halfTicks - 1) {
+                setBlock(tailX, 4, rowZ, "minecraft:redstone_wire")
             }
 
-            // Find all layers that have a note on this tick
-            val tickNotes = activeLayers.mapIndexedNotNull { layerIdx, layer ->
-                val note = layer.notes[tick] ?: return@mapIndexedNotNull null
-                val z = wingZForLayer(layerIdx)
-                z to note
-            }
+            placeNotesForTick(tick, wireX, rowZ)
 
-            if (tickNotes.isNotEmpty()) {
-                val minZ = tickNotes.minOf { it.first }
-                val maxZ = tickNotes.maxOf { it.first }
-                val noteZSet = tickNotes.map { it.first }.toSet()
-
-                // North wing (-Z) from centerZ-1 down to minZ, with booster repeater every 12 blocks
-                if (minZ < centerZ) {
-                    for (z in (centerZ - 1) downTo minZ) {
-                        val dist = centerZ - z
-                        val needsBooster = (dist % 12 == 0) && !noteZSet.contains(z)
-                        if (needsBooster) {
-                            setBlock(wireX, 4, z, "minecraft:unpowered_repeater", states = northPointingRepeater)
-                        } else {
-                            setBlock(wireX, 4, z, "minecraft:redstone_wire")
-                        }
-                    }
+            // Turnaround at end of row -> step forward (+Z) to next row
+            if (col == TICKS_PER_ROW - 1 && tick < halfTicks - 1) {
+                for (z in (rowZ + 1) until (rowZ + rowPitchZ)) {
+                    setBlock(tailX, 4, z, "minecraft:redstone_wire")
                 }
+                setBlock(tailX, 4, rowZ + rowPitchZ, "minecraft:redstone_wire")
+            }
+            lastLeftX = wireX
+            lastLeftZ = rowZ
+        }
 
-                // South wing (+Z) from centerZ+1 up to maxZ, with booster repeater every 12 blocks
-                if (maxZ > centerZ) {
-                    for (z in (centerZ + 1)..maxZ) {
-                        val dist = abs(z - centerZ)
-                        val needsBooster = (dist % 12 == 0) && !noteZSet.contains(z)
-                        if (needsBooster) {
-                            setBlock(wireX, 4, z, "minecraft:unpowered_repeater", states = southPointingRepeater)
-                        } else {
-                            setBlock(wireX, 4, z, "minecraft:redstone_wire")
-                        }
-                    }
-                }
+        // --- 4. Top Crossover bridging Left Wing -> Right Wing ---
+        val rightStartCellX = rightWingStartX + 3
+        for (z in (lastLeftZ + 1)..crossoverZ) {
+            setBlock(lastLeftX, 4, z, "minecraft:redstone_wire")
+        }
+        val crossMinX = minOf(lastLeftX, rightStartCellX)
+        val crossMaxX = maxOf(lastLeftX, rightStartCellX)
+        var crossDist = 0
+        for (x in crossMinX..crossMaxX) {
+            crossDist++
+            if (crossDist % 12 == 0) {
+                setBlock(x, 4, crossoverZ, "minecraft:unpowered_repeater", states = repeaterState(Dir.EAST, 0))
+            } else {
+                setBlock(x, 4, crossoverZ, "minecraft:redstone_wire")
+            }
+        }
+        for (z in (crossoverZ - 1) downTo lastRowZ) {
+            setBlock(rightStartCellX, 4, z, "minecraft:redstone_wire")
+        }
 
-                // Route a perpendicular redstone_wire stub directly INTO each note block
-                for ((noteZ, note) in tickNotes) {
-                    val clampedKey = note.key.coerceIn(NoteMath.MIN_MC_KEY, NoteMath.MAX_MC_KEY)
-                    setBlock(stubX, 4, noteZ, "minecraft:redstone_wire")
-                    // Base block under note block defines the Minecraft instrument
-                    setBlock(noteX, 3, noteZ, note.instrument.bedrockBaseBlock)
-                    // Note block directly in front of the wire stub at stubX
-                    setBlock(noteX, 4, noteZ, "minecraft:noteblock", notePitch = clampedKey)
+        // --- 5. Right Wing (second half: ticks halfTicks..totalTicks-1, snaking back -Z) ---
+        for (i in halfTicks until totalTicks) {
+            val local = i - halfTicks
+            val row = local / TICKS_PER_ROW
+            val col = local % TICKS_PER_ROW
+            val goingEast = (row % 2 == 0) // Starts near walkway heading East, turns around going West
+            val rowZ = (lastRowZ - row * rowPitchZ).coerceAtLeast(startZ)
+            val cellX = if (goingEast) {
+                rightWingStartX + 3 + (col * rowPitchX)
+            } else {
+                rightWingStartX + wingWidth - 3 - (col * rowPitchX)
+            }
+            val dir = if (goingEast) Dir.EAST else Dir.WEST
+            val delay = nextDelay(i)
+
+            setBlock(cellX, 4, rowZ, "minecraft:unpowered_repeater", states = repeaterState(dir, delay))
+            val wireX = if (goingEast) cellX + 1 else cellX - 1
+            val tailX = if (goingEast) cellX + 2 else cellX - 2
+            setBlock(wireX, 4, rowZ, "minecraft:redstone_wire")
+            if (col < TICKS_PER_ROW - 1 && i < totalTicks - 1) {
+                setBlock(tailX, 4, rowZ, "minecraft:redstone_wire")
+            }
+
+            placeNotesForTick(i, wireX, rowZ)
+
+            // Turnaround at end of row -> step back (-Z) toward entrance
+            if (col == TICKS_PER_ROW - 1 && i < totalTicks - 1 && rowZ - rowPitchZ >= startZ) {
+                for (z in (rowZ - 1) downTo (rowZ - rowPitchZ + 1)) {
+                    setBlock(tailX, 4, z, "minecraft:redstone_wire")
                 }
+                setBlock(tailX, 4, rowZ - rowPitchZ, "minecraft:redstone_wire")
             }
         }
 
@@ -205,10 +274,9 @@ object McWorldExporter {
             }
         }
 
-        // Spawn player right on the glass walkway looking down the song
-        val levelDatBytes = buildLevelDat(worldName, spawnX = 0, spawnY = 7, spawnZ = centerZ)
+        // Spawn player right at the control panel facing the glass pathway (+Z)
+        val levelDatBytes = buildLevelDat(worldName, spawnX = pathCenterX, spawnY = 5, spawnZ = panelZ - 1)
 
-        // Package everything into a .mcworld ZIP archive
         ZipOutputStream(output).use { zip ->
             zip.putNextEntry(ZipEntry("levelname.txt"))
             zip.write(worldName.toByteArray(Charsets.UTF_8))
@@ -232,23 +300,18 @@ object McWorldExporter {
         chunkZ: Int,
         extras: List<PlacedBlock>
     ) {
-        // Chunk version tag (0x2C = 44)
         db.put(chunkKey(chunkX, chunkZ, 0x2C), byteArrayOf(BLOCK_VERSION_CHUNK.toByte()))
-        // Finalized state tag (0x36 = 54) -> 2 (fully generated)
         db.put(chunkKey(chunkX, chunkZ, 0x36), byteArrayOf(2, 0, 0, 0))
 
-        // Build subchunk yIndex = 0 (covers world Y = 0..15)
         val palette = LinkedHashMap<PaletteEntry, Int>()
         fun paletteId(entry: PaletteEntry): Int =
             palette.getOrPut(entry) { palette.size }
 
-        // Ensure air is index 0
         val airId = paletteId(PaletteEntry("minecraft:air"))
         val bedrockId = paletteId(PaletteEntry("minecraft:bedrock"))
         val dirtId = paletteId(PaletteEntry("minecraft:dirt"))
         val grassId = paletteId(PaletteEntry("minecraft:grass_block"))
 
-        // Index order in Bedrock subchunk: (x * 16 + z) * 16 + y
         val blocks = IntArray(4096) { airId }
         for (x in 0 until 16) {
             for (z in 0 until 16) {
@@ -266,9 +329,10 @@ object McWorldExporter {
             val idx = (b.lx * 16 + b.lz) * 16 + b.ly
             blocks[idx] = paletteId(PaletteEntry(b.blockName, b.states))
 
+            val wx = chunkX * 16 + b.lx
+            val wz = chunkZ * 16 + b.lz
+
             if (b.notePitch != null) {
-                val wx = chunkX * 16 + b.lx
-                val wz = chunkZ * 16 + b.lz
                 val nbt = NbtWriter().apply {
                     beginCompound("")
                     writeStringTag("id", "Music")
@@ -280,13 +344,28 @@ object McWorldExporter {
                     endCompound()
                 }
                 blockEntities.write(nbt.toByteArray())
+            } else if (b.command != null) {
+                val nbt = NbtWriter().apply {
+                    beginCompound("")
+                    writeStringTag("id", "CommandBlock")
+                    writeIntTag("x", wx)
+                    writeIntTag("y", b.ly)
+                    writeIntTag("z", wz)
+                    writeStringTag("Command", b.command)
+                    writeByteTag("auto", 0)
+                    writeByteTag("powered", 0)
+                    writeByteTag("conditionMet", 1)
+                    writeByteTag("TrackOutput", 0)
+                    writeByteTag("isMovable", 1)
+                    endCompound()
+                }
+                blockEntities.write(nbt.toByteArray())
             }
         }
 
         val subChunkBytes = encodeSubChunkV8(blocks, palette.keys.toList())
         db.put(subChunkKey(chunkX, chunkZ, 0), subChunkBytes)
 
-        // Write block entity NBT records (tag 0x31 = 49) if this chunk has note blocks
         if (blockEntities.size() > 0) {
             db.put(chunkKey(chunkX, chunkZ, 0x31), blockEntities.toByteArray())
         }
@@ -295,12 +374,11 @@ object McWorldExporter {
     private fun encodeSubChunkV8(blocks: IntArray, paletteEntries: List<PaletteEntry>): ByteArray {
         val out = ByteArrayOutputStream()
         out.write(SUBCHUNK_VERSION)
-        out.write(1) // 1 storage layer
+        out.write(1)
 
-        // Choose smallest valid Bedrock bits-per-block in {1,2,3,4,5,6,8,16}
         val bpb = listOf(1, 2, 3, 4, 5, 6, 8, 16)
             .firstOrNull { (1 shl it) >= paletteEntries.size } ?: 8
-        out.write((bpb shl 1) or 0) // persistence flag 0
+        out.write((bpb shl 1) or 0)
 
         val blocksPerWord = 32 / bpb
         val wordCount = ceil(4096.0 / blocksPerWord).toInt()
@@ -321,11 +399,9 @@ object McWorldExporter {
         if (posInWord > 0) buf.putInt(word)
         out.write(buf.array())
 
-        // Palette length (int32 LE)
         val lenBuf = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(paletteEntries.size)
         out.write(lenBuf.array())
 
-        // Palette NBT compounds with real block states
         for (entry in paletteEntries) {
             val nbt = NbtWriter().apply {
                 beginCompound("")
@@ -335,7 +411,7 @@ object McWorldExporter {
                 entry.states.ints.forEach { (k, v) -> writeIntTag(k, v) }
                 entry.states.bytes.forEach { (k, v) -> writeByteTag(k, v) }
                 endCompound()
-                writeIntTag("version", 18100737) // Bedrock 1.20+ block state version
+                writeIntTag("version", 18100737)
                 endCompound()
             }
             out.write(nbt.toByteArray())
@@ -348,9 +424,9 @@ object McWorldExporter {
         val nbt = NbtWriter().apply {
             beginCompound("")
             writeStringTag("LevelName", worldName)
-            writeIntTag("Generator", 2) // 2 = Flat world
-            writeIntTag("GameType", 1) // 1 = Creative
-            writeIntTag("Difficulty", 0) // Peaceful
+            writeIntTag("Generator", 2)
+            writeIntTag("GameType", 1)
+            writeIntTag("Difficulty", 0)
             writeIntTag("StorageVersion", 10)
             writeIntTag("NetworkVersion", 685)
             writeIntTag("SpawnX", spawnX)
@@ -362,7 +438,7 @@ object McWorldExporter {
             writeByteTag("doweathercycle", 0)
             writeByteTag("domobspawning", 0)
             writeLongTag("RandomSeed", 123456789L)
-            writeLongTag("Time", 6000L) // Bright noon
+            writeLongTag("Time", 6000L)
             writeLongTag("LastPlayed", System.currentTimeMillis() / 1000L)
             writeIntListTag("lastOpenedWithVersion", listOf(1, 21, 0, 0, 0))
             endCompound()
@@ -381,9 +457,11 @@ object McWorldExporter {
         ByteBuffer.allocate(10).order(ByteOrder.LITTLE_ENDIAN)
             .putInt(cx)
             .putInt(cz)
-            .put(0x2F.toByte()) // SubChunkPrefix
+            .put(0x2F.toByte())
             .put(subY.toByte())
             .array()
+
+    private enum class Dir { NORTH, SOUTH, EAST, WEST }
 
     data class BlockState(
         val strings: Map<String, String> = emptyMap(),
@@ -406,6 +484,7 @@ object McWorldExporter {
         val lz: Int,
         val blockName: String,
         val states: BlockState,
-        val notePitch: Int?
+        val notePitch: Int? = null,
+        val command: String? = null
     )
 }
