@@ -71,15 +71,13 @@ object McWorldExporter {
                 .add(PlacedBlock(lx, y, lz, blockName, states, notePitch))
         }
 
-        // Set Bedrock repeater_delay to MAX (3 = 4 redstone ticks) so playback doesn't outrun itself.
-        val repeaterDelay = 3
+        // Auto-calculate the best delay (0..3 in Bedrock -> 1..4 redstone ticks, 100ms each)
+        // for EACH repeater using a cumulative timing accumulator so overall tempo matches
+        // the song's TPS accurately without rounding drift.
+        val redstoneTicksPerSongTick = (10.0 / song.tempoTps.coerceIn(2.0f, 20.0f))
+        var targetCumulativeRt = 0.0
+        var actualCumulativeRt = 0.0
 
-        // In Bedrock Edition, `minecraft:cardinal_direction = "west"` faces the repeater's
-        // OUTPUT arrow toward EAST (+X), away from the starter lever at x = 2.
-        val eastPointingRepeaterState = BlockState(
-            strings = mapOf("minecraft:cardinal_direction" to "west"),
-            ints = mapOf("repeater_delay" to repeaterDelay)
-        )
         val leverOnTopState = BlockState(
             strings = mapOf("lever_direction" to "up_east_west"),
             bytes = mapOf("open_bit" to 0)
@@ -101,8 +99,26 @@ object McWorldExporter {
             val stubX = repeaterX + 2
             val noteX = repeaterX + 3
 
+            val stepRedstoneTicks = if (tick == 0) {
+                1 // Start immediately on lever flip
+            } else {
+                targetCumulativeRt += redstoneTicksPerSongTick
+                val needed = kotlin.math.round(targetCumulativeRt - actualCumulativeRt).toInt()
+                needed.coerceIn(1, 4)
+            }
+            if (tick > 0) {
+                actualCumulativeRt += stepRedstoneTicks
+            }
+
+            // In Bedrock Edition, `minecraft:cardinal_direction = "west"` faces the repeater's
+            // OUTPUT arrow toward EAST (+X), away from the starter lever at x = 2.
+            val repeaterState = BlockState(
+                strings = mapOf("minecraft:cardinal_direction" to "west"),
+                ints = mapOf("repeater_delay" to (stepRedstoneTicks - 1))
+            )
+
             // Main spine along z = 4
-            setBlock(repeaterX, 4, 4, "minecraft:unpowered_repeater", states = eastPointingRepeaterState)
+            setBlock(repeaterX, 4, 4, "minecraft:unpowered_repeater", states = repeaterState)
             setBlock(wireX, 4, 4, "minecraft:redstone_wire")
             setBlock(stubX, 4, 4, "minecraft:redstone_wire")
             if (tick < lastTick) {
